@@ -15,7 +15,7 @@ from flask import (
     url_for,
 )
 
-from . import config, services
+from . import catalog, config, services
 from .db import get_db, init_db, recover_interrupted_batches
 
 
@@ -90,6 +90,66 @@ def create_app() -> Flask:
     @app.get("/healthz")
     def healthz():
         return {"status": "ok"}
+
+    # ------------------------------------------------------------- 浏览器目录
+    @app.get("/catalog")
+    def catalog_index():
+        return render_template(
+            "catalog_index.html", studies=catalog.list_studies()
+        )
+
+    @app.get("/catalog/<path:study_key>")
+    def catalog_detail(study_key: str):
+        # study_key = "<new_patient_id>/<new_study_uid>"，均为数字与点组成
+        parts = study_key.split("/", 1)
+        if len(parts) != 2 or not all(parts):
+            abort(404)
+        new_patient_id, new_study_uid = parts
+        info = catalog.get_catalog(new_patient_id, new_study_uid)
+        if info is None:
+            abort(404)
+        groups = (
+            catalog.get_grouped_entries(new_patient_id, new_study_uid)
+            if info["status"] == "ready" else []
+        )
+        return render_template(
+            "catalog_detail.html", info=info, groups=groups
+        )
+
+    @app.post("/catalog/backfill")
+    def catalog_backfill_request():
+        new_patient_id = (request.form.get("new_patient_id") or "").strip()
+        new_study_uid = (request.form.get("new_study_uid") or "").strip()
+        if not new_patient_id or not new_study_uid:
+            flash("请同时填写匿名 PatientID 与匿名 Study UID", "error")
+            return redirect(url_for("catalog_index"))
+        started = catalog.start_backfill_thread(new_patient_id, new_study_uid)
+        if started:
+            flash("目录补建已在后台开始，可刷新页面查看进度", "ok")
+        else:
+            flash("该检查已有补建任务在进行中", "error")
+        return redirect(url_for(
+            "catalog_detail",
+            study_key=f"{new_patient_id}/{new_study_uid}",
+        ))
+
+    @app.post("/catalog/<path:study_key>/backfill")
+    def catalog_backfill(study_key: str):
+        parts = study_key.split("/", 1)
+        if len(parts) != 2 or not all(parts):
+            abort(404)
+        new_patient_id, new_study_uid = parts
+        if catalog.get_catalog(new_patient_id, new_study_uid) is None:
+            abort(404)
+        started = catalog.start_backfill_thread(new_patient_id, new_study_uid)
+        if started:
+            flash("目录补建已在后台开始，可刷新页面查看进度", "ok")
+        else:
+            flash("该检查已有补建任务在进行中", "error")
+        return redirect(url_for(
+            "catalog_detail",
+            study_key=f"{new_patient_id}/{new_study_uid}",
+        ))
 
     @app.errorhandler(413)
     def too_large(_err):

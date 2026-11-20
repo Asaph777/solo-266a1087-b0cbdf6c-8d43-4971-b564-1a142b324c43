@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}浏览器目录{% endblock %}
+{% block body %}
+<section class="card">
+  <h2 style="margin-top:0;">浏览器目录：单帧 CT 按 IrradiationEventUID 归组</h2>
+  <p class="muted">
+    按匿名 PatientID 与匿名 Study UID 查询已发布的单帧 CT。同一序列只有一个已知
+    事件号时，无号实例标为“推定归属”；出现第二个事件号后自动退回“待归组”，
+    有号实例保留各自归属。跨批重复实例只列一次。日常查询直接读取已保存的归组结果。
+  </p>
+  {% if studies %}
+  <table>
+    <thead><tr>
+      <th>匿名 PatientID</th><th>匿名 Study UID</th><th>CT 实例数</th>
+      <th>目录状态</th><th>更新时间</th><th>操作</th>
+    </tr></thead>
+    <tbody>
+    {% for s in studies %}
+      <tr>
+        <td><code>{{ s.new_patient_id }}</code></td>
+        <td><code>{{ s.new_study_uid }}</code></td>
+        <td>{{ s.ct_count }}</td>
+        <td>
+          <span class="status-{{ s.status }}">
+            {{ s.status }}{% if s.building %}（补建中…）{% endif %}
+          </span>
+          {% if s.error %}<div class="muted" style="color:#b42318;">{{ s.error }}</div>{% endif %}
+        </td>
+        <td>{{ s.updated_at or '—' }}</td>
+        <td>
+          {% if s.status == 'ready' %}
+            <a class="btn" href="{{ url_for('catalog_detail',
+               study_key=s.new_patient_id ~ '/' ~ s.new_study_uid) }}">查看目录</a>
+          {% else %}
+            <button class="btn" disabled>暂无可展示结果</button>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">暂无已发布 CT。上传含单帧 CT 的批次后将自动生成目录。</p>
+  {% endif %}
+</section>
+
+<section class="card" id="backfill-form">
+  <h2 style="margin-top:0;">从已发布 ZIP 补建目录</h2>
+  <p class="muted">
+    补建在后台扫描所有 <code>ready</code> 批次的 ZIP，不影响新批次发布。
+    首次补建失败不会展示部分结果，可重试；已就绪目录重新补建失败时保留旧目录。
+    适用于本功能上线前已发布、尚未生成目录行的历史检查（匿名 ID 可从批次 ZIP 的
+    <code>manifest.csv</code> 获取）。
+  </p>
+  <form method="post" action="{{ url_for('catalog_backfill_request') }}">
+    <p>
+      <label>匿名 PatientID：
+        <input type="text" name="new_patient_id" required
+               style="width:220px;" placeholder="P000000000000">
+      </label>
+    </p>
+    <p>
+      <label>匿名 Study UID：
+        <input type="text" name="new_study_uid" required
+               style="width:420px;" placeholder="1.2.826...">
+      </label>
+    </p>
+    <button class="btn" type="submit">开始后台补建</button>
+  </form>
+</section>
+{% endblock %}

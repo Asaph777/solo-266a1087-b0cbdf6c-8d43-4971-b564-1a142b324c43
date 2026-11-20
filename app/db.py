@@ -58,6 +58,50 @@ CREATE TABLE IF NOT EXISTS batch_files (
 
 CREATE INDEX IF NOT EXISTS idx_batch_files_sop ON batch_files(sop_uid);
 CREATE INDEX IF NOT EXISTS idx_instances_sha  ON instances(sha256);
+
+-- 已发布“单帧 CT”实例的目录元数据，全部使用匿名后的新标识。
+-- 以匿名 SOP 为主键：跨批重复发布的同一实例只登记一次。
+CREATE TABLE IF NOT EXISTS ct_instances (
+    new_sop_uid     TEXT PRIMARY KEY,
+    new_patient_id  TEXT NOT NULL,
+    new_study_uid   TEXT NOT NULL,
+    new_series_uid  TEXT NOT NULL,
+    event_uid       TEXT,                       -- IrradiationEventUID；无号实例为 NULL
+    first_batch_id  TEXT NOT NULL,              -- 首次发布该实例的批次
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_ct_study  ON ct_instances(new_patient_id, new_study_uid);
+CREATE INDEX IF NOT EXISTS idx_ct_series ON ct_instances(new_series_uid);
+
+-- 浏览器目录：每个（匿名患者，匿名检查）一行，记录构建状态。
+-- building=1 表示后台补建/刷新进行中（ready 后再补建也置位，期间旧目录继续可读）。
+CREATE TABLE IF NOT EXISTS catalogs (
+    new_patient_id  TEXT NOT NULL,
+    new_study_uid   TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('building','ready','failed')),
+    building        INTEGER NOT NULL DEFAULT 0,
+    error           TEXT,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT,
+    PRIMARY KEY (new_patient_id, new_study_uid)
+);
+
+-- 保存的归组结果，日常查询直接读取本表，不再扫描 ZIP/对象存储。
+-- membership: confirmed=有号实例的确定归属；presumed=序列仅一个事件号时无号实例的
+-- 推定归属；pending=无号且无法推定（待归组），此时 event_uid 为 NULL。
+CREATE TABLE IF NOT EXISTS catalog_entries (
+    new_patient_id  TEXT NOT NULL,
+    new_study_uid   TEXT NOT NULL,
+    new_series_uid  TEXT NOT NULL,
+    event_uid       TEXT,
+    membership      TEXT NOT NULL CHECK (membership IN ('confirmed','presumed','pending')),
+    new_sop_uid     TEXT NOT NULL,
+    PRIMARY KEY (new_patient_id, new_study_uid, new_sop_uid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entries_catalog
+    ON catalog_entries(new_patient_id, new_study_uid, new_series_uid);
 """
 
 
@@ -114,6 +158,15 @@ def recover_interrupted_batches() -> list[str]:
                 "UPDATE batches SET status='failed', error='服务重启，批次中断', "
                 "finished_at=datetime('now') WHERE status='processing'"
             )
+        # 同样回收上次中断遗留的目录补建：building 中的首次构建退回 failed（不留
+        # 部分结果，可重试）；已是 ready 的目录只是清掉重入标志，旧归组结果照常可读。
+        conn.execute(
+            "UPDATE catalogs SET building=0, "
+            "status=CASE WHEN status='building' THEN 'failed' ELSE status END, "
+            "error=CASE WHEN status='building' "
+            "  THEN '服务重启，目录补建中断，可重试' ELSE error END, "
+            "updated_at=datetime('now') WHERE building=1"
+        )
         return ids
     finally:
         conn.close()

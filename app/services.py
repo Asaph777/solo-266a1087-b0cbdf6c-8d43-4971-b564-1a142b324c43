@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import os
 import shutil
 import sqlite3
@@ -10,8 +11,10 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from . import config, dicom_proc
+from . import catalog, config, dicom_proc
 from .db import get_db, immediate_tx
+
+logger = logging.getLogger(__name__)
 
 
 class BatchError(Exception):
@@ -164,6 +167,21 @@ def run_batch(batch_id: str, saved: list[tuple[str, Path]]):
                     "finished_at=datetime('now') WHERE id=?",
                     (str(zip_path), batch_id),
                 )
+                # 新批次与目录更新在同一事务里一起生效。目录刷新用 SAVEPOINT
+                # 隔离：即便目录写入失败，批次照常 ready、ZIP 照常可下载，
+                # 旧目录（若有）保持不变；失败可稍后用 ZIP 补建修复。
+                conn.execute("SAVEPOINT catalog_publish")
+                try:
+                    catalog.publish_ct_records(conn, batch_id, plan)
+                except Exception as exc:  # noqa: BLE001
+                    conn.execute("ROLLBACK TO SAVEPOINT catalog_publish")
+                    conn.execute("RELEASE SAVEPOINT catalog_publish")
+                    logger.warning(
+                        "批次 %s 的目录同步失败（不影响批次发布）: %s",
+                        batch_id, exc, exc_info=True,
+                    )
+                else:
+                    conn.execute("RELEASE SAVEPOINT catalog_publish")
         finally:
             conn.close()
         return batch_id

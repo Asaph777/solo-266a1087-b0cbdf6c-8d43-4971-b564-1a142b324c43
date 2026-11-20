@@ -1,7 +1,9 @@
 """生成含跨文件引用的合成 DICOM 样例（未压缩 Explicit VR Little Endian）。
 
 产物（输出到 samples/data/）：
-  ct_001.dcm, ct_002.dcm   —— 两张 CT 图像，共享同一 Study/Series，带像素数据
+  ct_001.dcm, ct_002.dcm   —— 两张 CT 图像，共享同一 Study/Series，带像素数据；
+                              ct_001 带 IrradiationEventUID，ct_002 无事件号，
+                              用于演示浏览器目录的推定归属/待归组规则
   rs_001.dcm               —— RT Structure Set，ReferencedFrameOfReferenceSequence
                               中引用两张 CT 的 SOPInstanceUID
   sr_001.dcm               —— SR 文档，ReferencedStudySequence/ReferencedSeriesSequence/
@@ -19,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+from pydicom.tag import Tag
 from pydicom.uid import (
     CTImageStorage,
     ExplicitVRLittleEndian,
@@ -32,6 +35,9 @@ PATIENT_NAME = "ZHANG^SAN"
 STUDY_UID = "1.2.826.0.1.9999.7777.1001"
 SERIES_CT_UID = "1.2.826.0.1.9999.7777.2001"
 FRAME_OF_REF_UID = "1.2.826.0.1.9999.7777.3001"
+# 仅 ct_001 带 IrradiationEventUID（(0008,3010)）；ct_002 无号，
+# 用于演示浏览器目录中“同序列唯一事件号 -> 无号实例推定归属”。
+IRRADIATION_EVENT_UID = "1.2.826.0.1.9999.7777.5001"
 SOP_CT_1 = "1.2.826.0.1.9999.7777.4001"
 SOP_CT_2 = "1.2.826.0.1.9999.7777.4002"
 SOP_RT = "1.2.826.0.1.9999.7777.4003"
@@ -70,7 +76,8 @@ def _write(ds: FileDataset, path: Path) -> None:
     ds.save_as(str(path), write_like_original=False)
 
 
-def make_ct(path: Path, sop_uid: str, instance_number: int, pixel_seed: int) -> None:
+def make_ct(path: Path, sop_uid: str, instance_number: int, pixel_seed: int,
+            event_uid: str | None = None) -> None:
     ds = FileDataset(str(path), Dataset(), file_meta=_file_meta(CTImageStorage, sop_uid),
                      preamble=b"\0" * 128)
     _patient_study(ds)
@@ -80,6 +87,8 @@ def make_ct(path: Path, sop_uid: str, instance_number: int, pixel_seed: int) -> 
     ds.SOPInstanceUID = sop_uid
     ds.SeriesNumber = 1
     ds.InstanceNumber = instance_number
+    if event_uid is not None:
+        ds.add_new(Tag("IrradiationEventUID"), "UI", event_uid)
     ds.FrameOfReferenceUID = FRAME_OF_REF_UID
     ds.ImagePositionPatient = [0.0, 0.0, float(instance_number) * 5.0]
     ds.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
@@ -215,7 +224,8 @@ def main(out_dir: Path) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
-    make_ct(out_dir / "ct_001.dcm", SOP_CT_1, 1, pixel_seed=11)
+    make_ct(out_dir / "ct_001.dcm", SOP_CT_1, 1, pixel_seed=11,
+            event_uid=IRRADIATION_EVENT_UID)
     make_ct(out_dir / "ct_002.dcm", SOP_CT_2, 2, pixel_seed=22)
     make_rtstruct(out_dir / "rs_001.dcm")
     make_sr(out_dir / "sr_001.dcm")

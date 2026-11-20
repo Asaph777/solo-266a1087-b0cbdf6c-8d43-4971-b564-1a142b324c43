@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}目录 {{ info.new_study_uid }}{% endblock %}
+{% block body %}
+{% set study_key = info.new_patient_id ~ '/' ~ info.new_study_uid %}
+<section class="card">
+  <h2 style="margin-top:0;">检查目录</h2>
+  <p>匿名 PatientID：<code>{{ info.new_patient_id }}</code></p>
+  <p>匿名 Study UID：<code>{{ info.new_study_uid }}</code></p>
+  <p>目录状态：
+    <span class="status-{{ info.status }}">
+      {{ info.status }}{% if info.building %}（补建中…）{% endif %}
+    </span>
+    ｜ 更新时间：{{ info.updated_at or '—' }}
+  </p>
+  {% if info.error %}<div class="flash error">{{ info.error }}</div>{% endif %}
+  <form method="post" action="{{ url_for('catalog_backfill', study_key=study_key) }}">
+    <button class="btn" type="submit"
+      {% if info.building %}disabled{% endif %}>
+      {% if info.building %}补建进行中…{% else %}从已发布 ZIP 补建 / 刷新目录{% endif %}
+    </button>
+    <span class="muted">后台扫描已发布 ZIP；期间新批次仍可正常发布。</span>
+  </form>
+</section>
+
+{% if info.status == 'ready' %}
+<section class="card">
+  <h2 style="margin-top:0;">归组结果（共 {{ groups | length }} 个序列）</h2>
+  {% if not groups %}
+    <p class="muted">该检查当前没有已登记的单帧 CT 实例。</p>
+  {% endif %}
+  {% for series in groups %}
+  <h3 style="margin-bottom:6px;">匿名 Series UID：<code>{{ series.series_uid }}</code></h3>
+  <table style="margin-bottom:18px;">
+    <thead><tr><th style="width:22%;">IrradiationEventUID</th><th style="width:14%;">归属</th><th>匿名 SOP UID</th></tr></thead>
+    <tbody>
+      {% for g in series.events %}
+      <tr>
+        <td><code>{{ g.event_uid }}</code></td>
+        <td>
+          {% if g.membership == 'confirmed' %}
+            <span class="status-ready">确定归属</span>
+          {% else %}
+            <span class="status-processing">推定归属</span>
+          {% endif %}
+        </td>
+        <td>
+          {% for sop in g.sop_uids %}<div><code>{{ sop }}</code></div>{% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% if series.pending %}
+      <tr>
+        <td><span class="muted">（无事件号）</span></td>
+        <td><span class="status-failed">待归组</span></td>
+        <td>
+          {% for sop in series.pending %}<div><code>{{ sop }}</code></div>{% endfor %}
+        </td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+  {% endfor %}
+  <p class="muted">
+    “推定归属”：该序列当前只有一个已知事件号，无号实例暂归于该事件；
+    一旦随新批次出现第二个事件号，这些实例将自动退回“待归组”。
+  </p>
+</section>
+{% elif info.status == 'failed' %}
+<section class="card">
+  <p>补建失败，不展示任何部分结果。修复后可点击上方按钮重试。</p>
+</section>
+{% else %}
+<section class="card">
+  <p>目录正在补建中，完成前不展示结果。可稍后刷新页面。</p>
+</section>
+{% endif %}
+{% endblock %}

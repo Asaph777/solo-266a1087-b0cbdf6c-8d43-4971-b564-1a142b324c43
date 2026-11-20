@@ -1,7 +1,9 @@
-# DICOM 影像批处理服务（匿名化 / 重标识）
+# DICOM 影像批处理服务（匿名化 / 重标识 / CT 照射事件目录）
 
 影像数据管理员将导出的 DICOM 整理为供研究数据湖关联使用的副本。本服务提供网页批量上传
-未压缩 DICOM、统一换号处理、并下载整批处理结果（zip）的能力。
+未压缩 DICOM、统一换号处理、并下载整批处理结果（zip）的能力；同时提供**浏览器目录**，
+按匿名 PatientID 与匿名 Study UID 查询已发布的单帧 CT，并按 `IrradiationEventUID`
+对照射事件归组。
 
 ## 处理规则
 
@@ -41,6 +43,38 @@
 5. **重试不变号**：确定性派生 + 映射表只插入不更新（`INSERT OR IGNORE`），重试绝不改变标识。
 6. **先落盘后入库**：对象文件 `fsync` + 原子 rename 后才写数据库记录。
 
+## 浏览器目录：单帧 CT 照射事件归组
+
+同一次扫描可能重建出多个 CT 序列。服务对每个已发布的**单帧 CT**（SOP Class 为
+CT Image Storage 且非多帧）登记目录元数据，全部使用匿名后的新标识，并按
+`IrradiationEventUID`（(0008,3010)，递归查找含嵌套序列）归组。
+
+### 归组规则（按序列计算）
+
+- 带事件号的实例永远按自身事件号**确定归属**（`confirmed`），重算不改变其归属；
+- 同一序列只有 **1 个**已知事件号时，该序列的无号实例标为**推定归属**（`presumed`）；
+- 同一序列有 0 个或 **≥2 个**事件号时，无号实例列为**待归组**（`pending`）；
+- 因此同一序列随新批次发布第二个事件号时，原先推定的实例自动退回待归组，
+  有号实例保留各自归属；
+- 跨批重复发布的同一实例（以匿名 SOP UID 为主键）只列一次。
+
+### 可靠性语义
+
+1. **批次与目录同事务生效**：新批次置 `ready` 与目录写入在同一个 IMMEDIATE 事务中，
+   目录刷新以 SAVEPOINT 隔离——即便目录写入失败，批次仍照常 `ready`、ZIP 照常下载，
+   旧目录保持不变，事后可用补建修复。
+2. **历史检查可从已发布 ZIP 补建**：补建在后台线程扫描所有 `ready` 批次的 ZIP，
+   扫描阶段不持有数据库写锁，**期间新批次仍可发布**；所有登记与归组在最后一个
+   事务中一次生效。
+3. **首次就绪即覆盖当时已发布的 CT**：补建完成后目录包含补建开始时已发布的全部
+   单帧 CT；补建期间发布的新批次由其自身发布事务登记，两者汇合后目录无遗漏。
+4. **失败不展示部分结果，可重试**：首次补建失败时目录为 `failed` 且不写任何条目；
+   已就绪目录重新补建失败时保留旧目录与旧条目（状态仍为 `ready`，仅记录错误）。
+5. **重启恢复**：进程启动时回收中断的补建任务——首次构建退回 `failed`（可重试），
+   已就绪目录仅清除补建标志，旧归组结果继续可读。
+6. **日常查询读物化结果**：归组结果保存在 `catalog_entries`，页面查询不再扫描
+   ZIP 或对象存储。
+
 ## 目录结构
 
 ```
@@ -50,9 +84,10 @@ app/
   identifiers.py   确定性 UID / PatientID 派生
   dicom_proc.py    DICOM 校验、标识收集、映射、匿名化重标识、对象落盘
   services.py      批次编排、zip 原子打包、CSV 清单、状态机
+  catalog.py       单帧 CT 目录：事件提取、归组算法、物化刷新、ZIP 补建
   web.py           Flask 路由与应用工厂
   wsgi.py          gunicorn 入口
-  templates/       上传页、批次详情页
+  templates/       上传页、批次详情页、目录列表/详情页
 samples/
   generate_samples.py  合成样例生成器（含跨文件引用）
   data/                生成的 4 个样例 DICOM
@@ -86,7 +121,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 # 生成含跨文件引用的合成样例
 python samples/generate_samples.py
 
-# 运行测试（15 个，含多进程并发）
+# 运行测试（31 个，含多进程并发、目录归组与 ZIP 补建）
 pytest -q
 
 # 本地启动
@@ -111,6 +146,10 @@ DICOM_DATA_DIR=./data python -m flask --app app.wsgi:app run --debug
 | POST | `/upload` | multipart 多文件上传并同步处理，重定向到批次详情 |
 | GET | `/batches/<id>` | 批次状态、错误信息、文件清单 |
 | GET | `/batches/<id>/download` | 下载整批 zip（仅 `ready` 可用，否则 409） |
+| GET | `/catalog` | 浏览器目录：按匿名 PatientID/Study 列出检查与目录状态，含手动补建表单 |
+| GET | `/catalog/<匿名PatientID>/<匿名StudyUID>` | 检查详情：按序列与 IrradiationEventUID 展示归组结果 |
+| POST | `/catalog/backfill` | 按表单中的匿名 PatientID + Study UID 发起后台 ZIP 补建 |
+| POST | `/catalog/<匿名PatientID>/<匿名StudyUID>/backfill` | 对已登记检查发起/重试后台补建（刷新） |
 | GET | `/healthz` | 健康检查 |
 
 下载的 zip 内含处理后的 DICOM（以新 SOP UID 命名）与 `manifest.csv`，
@@ -121,6 +160,7 @@ DICOM_DATA_DIR=./data python -m flask --app app.wsgi:app run --debug
 `samples/generate_samples.py` 生成 4 个未压缩 Explicit VR Little Endian 文件：
 
 - `ct_001.dcm` / `ct_002.dcm`：两张 64×64 带像素的 CT，共享 Study/Series；
+  `ct_001` 带 `IrradiationEventUID`、`ct_002` 无事件号，用于演示目录的推定归属；
 - `rs_001.dcm`：RT Structure Set，经 `ReferencedFrameOfReferenceSequence`
   → `RTReferencedStudySequence` → `ContourImageSequence` 跨文件引用两张 CT 的 SOP UID；
 - `sr_001.dcm`：Enhanced SR，含 `ReferencedStudySequence`、`ReferencedSeriesSequence`、
